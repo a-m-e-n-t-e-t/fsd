@@ -85,6 +85,11 @@ const RETRY_LOG_EVERY = 10;
 let _apiErrStreak = 0;
 let _apiOkCount = 0;
 let _kaIdleCount = 0;
+// v1.4.6: счётчик подряд падающих загрузок и бэкофф (30с → ×2 → 10 мин макс)
+let _dlFailStreak = 0;
+const DL_FAIL_BASE_DELAY_MS = 30 * 1000;
+const DL_FAIL_MAX_DELAY_MS = 10 * 60 * 1000;
+const ALARM_DL_BACKOFF = 'fsd_dl_backoff';
 let _runStats = { processed: 0, ok: 0, apiTimeout: 0, apiNotFound: 0, netErr: 0, dbUpdated: 0, dlStarted: 0, dlQueued: 0 };
 function resetRunStats() {
     _apiErrStreak = 0;
@@ -794,8 +799,10 @@ async function startDownloadInternal(url_s, url_fh, opts) {
     activeDownloadUrls.add(url_fh);
     await startDownloadTimeout(url_s);
     if (!opts || opts.persist !== false) await persistRuntimeState();
-    // v1.4.2: имя сохраняемого файла = исходное имя минус текст между
-    // последним "-" и ".zip"
+    // v1.4.6: имя из URL работает только для прямых .zip-ссылок; кэш-ссылка
+    // (fichub.net/cache/html/<id>) расширения в пути не имеет, поэтому
+    // savedFileName вернёт '' и чистку имени делает onDeterminingFilename
+    // через cleanFichubName
     launchDownload(url_fh, savedFileName(url_fh), async () => {
         activeDownloadUrls.delete(url_fh);
         closePendingDownload(url_s);
@@ -806,7 +813,7 @@ async function startDownloadInternal(url_s, url_fh, opts) {
         }
         pumpDownloadQueue();
     }, (downloadId) => {
-        console.log(fsd_monitor.c_u_s + 1, ' загрузка началась, id:', downloadId);
+        console.log('загрузка началась, id:', downloadId);
     });
 }
 
@@ -942,18 +949,14 @@ async function handleDownloadComplete(delta, dwd) {
         } else {
             const baseName = (downloadItem.filename || '').split(PATH_SEPARATOR_REGEX).pop();
             // v1.3.9: пустой filename не затирает file_p
-            // v1.4.4: имя сверяется с ожидаемым (savedFileName(rec.url_fh)).
-            // Слепая нормализация убрана: для имён сервера с дефисами, не
-            // совпадающих с именем из URL, повторный stripDynamicSuffix
-            // отрезал бы честную часть имени. Принимаем очищенное имя только
-            // если оно совпадает с ожидаемым, иначе сохраняем как есть.
+            // v1.4.6: имя вычищается детерминированно — из серверного имени
+            // отрезается хвост -<cacheId>, где cacheId — последний сегмент
+            // url_fh (fichub.net/cache/html/<id>). Ровно то же имя, что
+            // onDeterminingFilename пишет на диск, поэтому file_p совпадает
+            // с файлом в «Загрузках»
             if (baseName) {
-                const expected = savedFileName(rec.url_fh);
-                if (expected && (baseName === expected || stripDynamicSuffix(baseName) === expected)) {
-                    rec.file_p = expected;
-                } else {
-                    rec.file_p = baseName;
-                }
+                const cleaned = cleanFichubName(baseName, downloadItem.url);
+                rec.file_p = cleaned || baseName;
             }
             rec.id_f = delta.id;
             // v1.4.0: успешная загрузка — попытка ok; need_upd согласован
@@ -975,6 +978,7 @@ async function handleDownloadComplete(delta, dwd) {
             await bumpMetric('total_invalid_files');
         } else {
             fsd_monitor.c_u_s++;
+            _dlFailStreak = 0; // v1.4.6: успешная загрузка сбрасывает бэкофф
             await bumpMetric('total_downloads_completed');
             log('info', 'bg', 'загрузка завершена: ' + (rec.file_p || rec.url_s));
         }
@@ -1010,7 +1014,22 @@ async function handleDownloadInterrupted(delta, dwd) {
         await bumpMetric(notFoundError ? 'total_urls_not_found' : 'total_urls_timeout');
         try { await chrome.downloads.erase({ id: delta.id }); } catch (e) { log('debug', 'bg', 'не удалось удалить запись из истории загрузок', e); }
         await persistRuntimeState();
-        finishDownloadStep();
+        // v1.4.6: бэкофф по подряд падающим загрузкам — раньше следующий URL
+        // стартовал мгновенно и тоже падал (шторм SERVER_FAILED при 429 на
+        // стороне кэша фикхаба). Пауза растёт: 30с, 60с, 120с … до 10 мин;
+        // успешная загрузка сбрасывает счётчик. Пауза через alarm — в MV3
+        // setTimeout живёт недольше service worker'а
+        _dlFailStreak++;
+        const dlDelayMs = Math.min(DL_FAIL_BASE_DELAY_MS * Math.pow(2, _dlFailStreak - 1), DL_FAIL_MAX_DELAY_MS);
+        if (_dlFailStreak >= 2) {
+            console.warn('ошибок загрузки подряд:', _dlFailStreak, '— пауза', Math.round(dlDelayMs / 1000), 'сек перед продолжением');
+            (async () => {
+                await alarmDelay(ALARM_DL_BACKOFF, dlDelayMs);
+                finishDownloadStep();
+            })();
+        } else {
+            finishDownloadStep();
+        }
         return;
     }
     
@@ -1041,6 +1060,45 @@ async function resumeDownload(downloadId) {
         downloadResumeAttempts.set(newDownloadId, attempts);
         activeDownloadUrls.add(rec.url_fh);
         persistRuntimeState();
+    });
+}
+
+// v1.4.6: детерминированная зачистка динамического хвоста фикхаба. Хвост
+// в серверном имени всегда равен последнему сегменту url_fh:
+// fichub.net/cache/html/qkov262v → Evangelion_Reprise-...-qkov262v.zip →
+// Evangelion_Reprise-....zip. Раньше savedFileName() требовал ".zip" в пути
+// url_fh, а кэш-ссылка расширения не имеет — параметр filename никогда не
+// передавался, и Chrome сохранял файл с серверным именем и хвостом.
+function cleanFichubName(suggestedName, url) {
+    if (!suggestedName || typeof suggestedName !== 'string') return '';
+    let cacheId = '';
+    try {
+        const segs = new URL(url).pathname.split('/').filter(Boolean);
+        cacheId = segs.length ? decodeURIComponent(segs[segs.length - 1]) : '';
+    } catch (e) { return suggestedName; }
+    if (!cacheId || !/\.zip$/i.test(suggestedName)) return suggestedName;
+    const base = suggestedName.slice(0, -4);
+    const tail = '-' + cacheId;
+    if (base.length > tail.length && base.toLowerCase().endsWith(tail.toLowerCase())) {
+        return base.slice(0, base.length - tail.length) + '.zip';
+    }
+    console.log('onDeterminingFilename: хвост не совпал с id кэша, имя оставлено:', suggestedName);
+    return suggestedName;
+}
+
+// v1.4.6: слушатель обязан регистрироваться синхронно на верхнем уровне
+// service worker — при пробуждении SW выживают только синхронные слушатели.
+// Переопределяет имя ДО записи файла на диск, независимо от Content-Disposition.
+if (chrome.downloads.onDeterminingFilename) {
+    chrome.downloads.onDeterminingFilename.addListener(function (downloadItem, suggest) {
+        try {
+            if (!downloadItem || !downloadItem.url || new URL(downloadItem.url).hostname !== FICHUB_HOST) return;
+            const suggested = (downloadItem.filename || '').split(PATH_SEPARATOR_REGEX).pop();
+            const cleaned = cleanFichubName(suggested, downloadItem.url);
+            if (cleaned && cleaned !== suggested) {
+                suggest({ filename: cleaned, conflictAction: 'overwrite' });
+            }
+        } catch (e) { /* имя не изменено — сработает стандартное сохранение */ }
     });
 }
 
