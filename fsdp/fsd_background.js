@@ -1,17 +1,56 @@
 'use strict';
 import {
-    FICHUB_HOST, STORE_NAME, MAX_RESUME_ATTEMPTS, FIVE_YEARS_MS,
-    t_rec_sl, t_monitor, parseDate, normalize, buildFileName,
-    splitLegacyStatus, ATTEMPT_STATUSES, computeNeedUpd, isStaleOngoing, getDB, saveMonitorState, loadMonitorState,
-    saveQueueArr, saveRuntimeState, loadRuntimeState, saveFetchState,
-    loadFetchState, clearAllFetchStates, saveDownloadQueue, loadDownloadQueue,
-    clearDownloadQueue, loadMetrics, updateMetrics, saveMetrics, flushMetrics,
-    DEFAULT_METRICS, clearAllState, loadSettings, getCachedSettings,
-    refreshSettingsCache, saveSettings, log, flushLog, clearLog,
-    validateDownloadedFile,
+    FICHUB_HOST, STORE_NAME, MAX_RESUME_ATTEMPTS, FIVE_YEARS_MS, t_rec_sl, t_monitor,
+    parseDate, normalize, buildFileName, splitLegacyStatus, ATTEMPT_STATUSES, computeNeedUpd,
+    stripDynamicSuffix, getDB, saveMonitorState, loadMonitorState, saveQueueArr, saveRuntimeState,
+    loadRuntimeState, saveFetchState, loadFetchState, saveDownloadQueue, loadDownloadQueue, loadMetrics,
+    updateMetrics, saveMetrics, DEFAULT_METRICS, clearAllState, getCachedSettings, refreshSettingsCache,
+    saveSettings, log, clearLog, validateDownloadedFile
 } from './fsd_shared.js';
 
 function S() { return getCachedSettings(); }
+
+// v1.4.2: инкремент числового счётчика метрик — раньше каждый вызов разворачивался
+// в «updateMetrics(m => { m.X++; return m; })» в десяти местах.
+function bumpMetric(key, amount = 1) {
+    return updateMetrics(m => { m[key] = (Number(m[key]) || 0) + amount; return m; });
+}
+
+// v1.4.2: правило имени сохраняемого файла — «исходное имя минус текст между
+// последним "-" и ".zip"». Динамический хвост фикхаба меняется при каждой
+// регенерации архива и порождал дубли « (1)», « (2)» на диске.
+function fileNameFromUrl(url) {
+    if (!url || typeof url !== 'string') return '';
+    try {
+        const base = decodeURIComponent(new URL(url).pathname.split('/').pop() || '');
+        if (!base || !/\.zip$/i.test(base)) return '';
+        // chrome.downloads.download: filename — относительный путь без разделителей
+        if (base.includes('/') || base.includes('\\') || base.includes('\u0000')) return '';
+        return base;
+    } catch (e) { return ''; }
+}
+function savedFileName(url_fh) {
+    const raw = fileNameFromUrl(url_fh);
+    if (!raw) return '';
+    const cleaned = stripDynamicSuffix(raw);
+    return cleaned || raw;
+}
+
+// v1.4.2: единый запуск загрузки — раньше колбэки chrome.downloads.download
+// дублировались в startDownloadInternal и resumeDownload почти один в один.
+function launchDownload(url, filename, onFail, onOk) {
+    const opts = { url, saveAs: false, conflictAction: 'overwrite' };
+    if (filename) opts.filename = filename;
+    chrome.downloads.download(opts, function (downloadId) {
+        if (chrome.runtime.lastError) {
+            console.log('ошибка загрузки:', chrome.runtime.lastError.message);
+            if (onFail) onFail();
+        } else {
+            bumpMetric('total_downloads_started');
+            if (onOk) onOk(downloadId);
+        }
+    });
+}
 
 const STATUS_BATCH = 100;
 const PATH_SEPARATOR_REGEX = /[\/\\]/;
@@ -233,7 +272,7 @@ function sendStatus() {
 }
 
 function audit_fields(v) { if (v === undefined || v === null) return ''; return v; }
-const RECORD_FIELDS = ['url_s', 'name', 's_status', 's_att', 't_att', 'date_upd', 'url_fh', 'file_p', 'id_f', 'hash_f', 'need_upd'];
+const RECORD_FIELDS = ['url_s', 'name', 's_status', 's_att', 't_att', 'date_upd', 'url_fh', 'file_p', 'id_f', 'need_upd'];
 
 function recordsDiffer(a, b) {
     return RECORD_FIELDS.some(f => a[f] !== b[f]);
@@ -255,12 +294,9 @@ function fixUrl(url) {
 
 function extractUrls(res) {
     const urls = {};
-    if (res.epub_url && res.epub_url.length) urls.epub = fixUrl(res.epub_url);
     if (res.html_url && res.html_url.length) urls.html = fixUrl(res.html_url);
-    if (res.mobi_url && res.mobi_url.length) urls.mobi = fixUrl(res.mobi_url);
-    if (res.pdf_url && res.pdf_url.length) urls.pdf = fixUrl(res.pdf_url);
     if (!res.urls) return urls;
-    const types = ['epub', 'html', 'mobi', 'pdf'];
+    const types = ['html'];
     for (let i = 0; i < types.length; ++i) {
         if (res.urls[types[i]]) urls[types[i]] = fixUrl(res.urls[types[i]]);
     }
@@ -274,8 +310,20 @@ async function fetchEpubApi(url_s) {
     } else {
         console.log('fetchEpubApi: возобновление с попытки', state.attempt, 'для', url_s, '(backoff_429 =', state.backoff_429_ms, 'мс)');
     }
+    // v1.4.2: хелперы против дублирования — раньше паттерн «attempt++, сохранить
+    // состояние, пауза, continue» повторялся пять раз, а «отмена + сброс состояния»
+    // — трижды
+    const saveAndRetry = async (delayMs) => {
+        state.attempt++;
+        await saveFetchState(url_s, state);
+        await shortDelay(delayMs);
+    };
+    const cancelledResult = async () => {
+        await saveFetchState(url_s, null);
+        return { ok: false, status: 'cancelled' };
+    };
     while (state.attempt < API_MAX_RETRIES) {
-        if (is_cancelled) { await saveFetchState(url_s, null); return { ok: false, status: 'cancelled' }; }
+        if (is_cancelled) return await cancelledResult();
         // v1.3.9: heartbeat — детектор зависания (KEEPALIVE) меряет время с
         // последней попытки, а не с начала обработки URL. Легитимные длинные
         // серии ретраев (до 60 попыток, 429-бэкофф до 120с) больше не убиваются
@@ -286,22 +334,20 @@ async function fetchEpubApi(url_s) {
             resp = await fetch(FICHUB_API_BASE + encodeURIComponent(url_s), { signal: AbortSignal.timeout(API_FETCH_TIMEOUT_MS) });
         } catch (e) {
             if (state.attempt % RETRY_LOG_EVERY === 0) console.warn('fetchEpubApi: сетевая ошибка, попытка', state.attempt + 1, e);
-            state.attempt++;
-            await saveFetchState(url_s, state);
-            await shortDelay(API_NETWORK_ERROR_DELAY_MS);
+            await saveAndRetry(API_NETWORK_ERROR_DELAY_MS);
             continue;
         }
         if (resp.status === 429) {
-            await updateMetrics(m => { m.total_429_received++; return m; });
+            await bumpMetric('total_429_received');
             const retryAfterHeader = resp.headers.get('Retry-After');
             let delayMs = retryAfterHeader ? (Number(retryAfterHeader) * 1000) || state.backoff_429_ms : state.backoff_429_ms;
             console.warn('fetchEpubApi: HTTP 429, ждём', (delayMs / 1000).toFixed(1), 'сек, попытка', state.attempt + 1);
-            if (is_cancelled) { await saveFetchState(url_s, null); return { ok: false, status: 'cancelled' }; }
+            if (is_cancelled) return await cancelledResult();
             state.attempt++;
             state.backoff_429_ms = Math.min(state.backoff_429_ms * 2, S().API_429_MAX_DELAY_MS);
             await saveFetchState(url_s, state);
             const delayRes = await smartDelay(delayMs, ALARM_API_BACKOFF_PREFIX + '429_' + state.attempt);
-            if (delayRes.kind === 'cancelled') { await saveFetchState(url_s, null); return { ok: false, status: 'cancelled' }; }
+            if (delayRes.kind === 'cancelled') return await cancelledResult();
             continue;
         }
         if (API_FATAL_STATUSES.has(resp.status)) {
@@ -311,34 +357,28 @@ async function fetchEpubApi(url_s) {
         }
         if (!resp.ok) {
             if (state.attempt % RETRY_LOG_EVERY === 0) console.warn('fetchEpubApi: HTTP', resp.status, 'попытка', state.attempt + 1);
-            state.attempt++;
-            await saveFetchState(url_s, state);
-            await shortDelay(API_NETWORK_ERROR_DELAY_MS);
+            await saveAndRetry(API_NETWORK_ERROR_DELAY_MS);
             continue;
         }
         let res;
         try { res = await resp.json(); } catch (e) {
             if (state.attempt % RETRY_LOG_EVERY === 0) console.warn('fetchEpubApi: ответ не JSON, попытка', state.attempt + 1);
-            state.attempt++;
-            await saveFetchState(url_s, state);
-            await shortDelay(API_NETWORK_ERROR_DELAY_MS);
+            await saveAndRetry(API_NETWORK_ERROR_DELAY_MS);
             continue;
         }
         if (!res) {
             if (state.attempt % RETRY_LOG_EVERY === 0) console.warn('fetchEpubApi: пустой ответ');
-            state.attempt++;
-            await saveFetchState(url_s, state);
-            await shortDelay(API_NETWORK_ERROR_DELAY_MS);
+            await saveAndRetry(API_NETWORK_ERROR_DELAY_MS);
             continue;
         }
         if ('retry_after' in res) {
             const delaySec = Number(res.retry_after) || API_DEFAULT_RETRY_DELAY_SEC;
             console.log('fetchEpubApi: retry_after', delaySec, 'сек, попытка', state.attempt + 1, 'error:', res.error || res.err || 0);
-            if (is_cancelled) { await saveFetchState(url_s, null); return { ok: false, status: 'cancelled' }; }
+            if (is_cancelled) return await cancelledResult();
             state.attempt++;
             await saveFetchState(url_s, state);
             const delayRes2 = await smartDelay(delaySec * 1000, ALARM_API_BACKOFF_PREFIX + 'retry_' + state.attempt);
-            if (delayRes2.kind === 'cancelled') { await saveFetchState(url_s, null); return { ok: false, status: 'cancelled' }; }
+            if (delayRes2.kind === 'cancelled') return await cancelledResult();
             continue;
         }
         const hasError = ('error' in res && res.error != 0) || ('err' in res && res.err != 0);
@@ -376,14 +416,13 @@ async function fetchEpubApi(url_s) {
                 const m2 = infoText.match(STATUS_REGEX);
                 if (m2 && m2[1]) s_status = m2[1].replace(/<[^>]+>/g, '').trim();
             }
-            const hash_f = (res.hashes && (res.hashes.epub || res.hashes.html)) || '';
-            _apiErrStreak = 0;
+            _apiErrStreak = 0; // v1.4.2: hash_f не читается — динамический, вызывает ложные срабатывания
             _apiOkCount++;
             if (_apiOkCount === 1 || _apiOkCount % API_EVENT_LOG_EVERY === 0) {
-                console.log('fetchEpubApi: успех', _apiOkCount > 1 ? '(' + _apiOkCount + ')' : '', 'url_fh =', urls.html || urls.epub);
+                console.log('fetchEpubApi: успех', _apiOkCount > 1 ? '(' + _apiOkCount + ')' : '', 'url_fh =', urls.html);
             }
             await saveFetchState(url_s, null);
-            return { ok: true, url_fh: urls.html || urls.epub || '', urls, s_status, date_upd: r_date.toISOString(), hash_f };
+            return { ok: true, url_fh: urls.html || '', urls, s_status, date_upd: r_date.toISOString() };
         }
         if (state.attempt % RETRY_LOG_EVERY === 0) console.log('fetchEpubApi: нет ссылок, попытка', state.attempt + 1);
         state.attempt++;
@@ -427,8 +466,8 @@ async function processUrl(url_s) {
         if (!result.ok) {
             fsd_monitor.c_e_s++;
             _runStats.processed++;
-            if (result.status === 'timeout') { _runStats.apiTimeout++; await updateMetrics(m => { m.total_urls_timeout++; return m; }); }
-            else if (result.status === 'not_found') { _runStats.apiNotFound++; await updateMetrics(m => { m.total_urls_not_found++; return m; }); }
+            if (result.status === 'timeout') { _runStats.apiTimeout++; await bumpMetric('total_urls_timeout'); }
+            else if (result.status === 'not_found') { _runStats.apiNotFound++; await bumpMetric('total_urls_not_found'); }
             else _runStats.netErr++;
             await markErrorRecord(url_s, result.status === 'not_found');
         } else {
@@ -436,7 +475,7 @@ async function processUrl(url_s) {
             _runStats.ok++;
             await add_sl({
                 url_s: url_s, url_fh: result.url_fh, s_status: result.s_status,
-                date_upd: result.date_upd, file_p: '', id_f: '', hash_f: result.hash_f || '',
+                date_upd: result.date_upd, file_p: '', id_f: '',
                 s_att: 'ok', t_att: Date.now(), // v1.4.0: успешный ответ API — факт попытки
             }, false);
         }
@@ -456,7 +495,7 @@ async function processUrl(url_s) {
         _runStats.processed++;
         _runStats.netErr++;
         await markErrorRecord(url_s, false);
-        await updateMetrics(m => { m.total_urls_timeout++; return m; });
+        await bumpMetric('total_urls_timeout');
     }
     // v1.3.9: зомби-ветка не затирает URL, который к этому моменту начал
     // обрабатывать новый цикл (после kill детектором зависания)
@@ -520,7 +559,6 @@ async function fix(arr_file_p = []) {
             }
         }
         record_sl.id_f = original.id_f || '';
-        record_sl.hash_f = audit_fields(original.hash_f);
         // v1.4.0: инвариант «файл есть ⟹ попытка успешна» (как в миграции)
         if (record_sl.s_att === '' && record_sl.file_p !== '') record_sl.s_att = 'ok';
         record_sl.need_upd = typeof original.need_upd === 'boolean' ? original.need_upd : computeNeedUpd(record_sl.s_att, record_sl.s_status, record_sl.date_upd);
@@ -756,22 +794,19 @@ async function startDownloadInternal(url_s, url_fh, opts) {
     activeDownloadUrls.add(url_fh);
     await startDownloadTimeout(url_s);
     if (!opts || opts.persist !== false) await persistRuntimeState();
-    
-    chrome.downloads.download({ url: url_fh, saveAs: false, conflictAction: 'overwrite' }, function (downloadId) {
-        if (chrome.runtime.lastError) {
-            console.log('ошибка загрузки:', chrome.runtime.lastError.message);
-            activeDownloadUrls.delete(url_fh);
-            closePendingDownload(url_s);
-            persistRuntimeState();
-            if (activeDownloadUrls.size === 0) {
-                fsd_monitor.flag_dwd = false;
-                scheduleNext();
-            }
-            pumpDownloadQueue();
-        } else {
-            console.log(fsd_monitor.c_u_s + 1, ' загрузка началась, id:', downloadId);
-            updateMetrics(m => { m.total_downloads_started++; return m; });
+    // v1.4.2: имя сохраняемого файла = исходное имя минус текст между
+    // последним "-" и ".zip"
+    launchDownload(url_fh, savedFileName(url_fh), async () => {
+        activeDownloadUrls.delete(url_fh);
+        closePendingDownload(url_s);
+        persistRuntimeState();
+        if (activeDownloadUrls.size === 0) {
+            fsd_monitor.flag_dwd = false;
+            scheduleNext();
         }
+        pumpDownloadQueue();
+    }, (downloadId) => {
+        console.log(fsd_monitor.c_u_s + 1, ' загрузка началась, id:', downloadId);
     });
 }
 
@@ -797,7 +832,6 @@ async function add_sl(exp_rec, noDownload = false) {
     record_sl.name = buildFileName(record_sl.url_s);
     record_sl.file_p = exp_rec.file_p || '';
     record_sl.id_f = exp_rec.id_f || '';
-    record_sl.hash_f = exp_rec.hash_f || '';
     // предварительный расчёт (для reasons); финальный — перед put,
     // после того как ветки ниже могли изменить поля
     record_sl.need_upd = computeNeedUpd(record_sl.s_att, record_sl.s_status, record_sl.date_upd);
@@ -807,18 +841,15 @@ async function add_sl(exp_rec, noDownload = false) {
     const exist_rec = (await tx.store.get(record_sl.url_s)) || new t_rec_sl();
     const exist_date = parseDate(exist_rec.date_upd);
     
-    const hashChanged = record_sl.hash_f !== '' && exist_rec.hash_f !== '' && record_sl.hash_f !== exist_rec.hash_f;
-    const hashNew = record_sl.hash_f !== '' && exist_rec.hash_f === '';
+    // v1.4.2: причины обновления — ТОЛЬКО новая дата обновления и пустые поля
+    // в записи. Работа с hash_f убрана: хеш фикхаба динамический (регенерация
+    // zip) и вызывал ложные срабатывания — «обновления» и перекачки без новых
+    // глав. Изменения статуса/попытки без новых данных ловит ветка «touch» ниже.
     const reasons = [];
-    
     if (parsed_date > exist_date) reasons.push('новая дата');
-    if (record_sl.url_fh !== '' && record_sl.url_fh !== exist_rec.url_fh) reasons.push('новый url_fh');
-    if (hashChanged) reasons.push('изменился hash контента');
-    if (hashNew) reasons.push('первый hash');
+    if (record_sl.url_fh !== '' && exist_rec.url_fh === '') reasons.push('заполнен url_fh');
+    if (record_sl.s_status !== '' && exist_rec.s_status === '') reasons.push('заполнен s_status');
     if (exist_rec.file_p === '') reasons.push('нет file_p');
-    if (record_sl.s_status !== exist_rec.s_status) reasons.push('статус: ' + exist_rec.s_status + ' → ' + record_sl.s_status);
-    if (record_sl.s_att !== (exist_rec.s_att || '')) reasons.push('s_att: ' + (exist_rec.s_att || '') + ' → ' + record_sl.s_att);
-    if (record_sl.need_upd !== !!exist_rec.need_upd) reasons.push('need_upd: ' + !!exist_rec.need_upd + ' → ' + record_sl.need_upd);
 
     const needsUpdate = reasons.length > 0;
     if (needsUpdate) {
@@ -827,8 +858,8 @@ async function add_sl(exp_rec, noDownload = false) {
     }
     
     if (!needsUpdate) {
-        // v1.4.0: «touch» — существенных изменений нет, но живая проверка
-        // фиксирует факт попытки (t_att) для UI и будущих политик; без
+        // «touch» — существенных изменений нет, но живая проверка фиксирует
+        // факт попытки (s_att/t_att/need_upd) для UI и будущих политик; без
         // счётчика dbUpdated и без шума в логе
         if (record_sl.t_att > 0 && record_sl.t_att > (Number(exist_rec.t_att) || 0)) {
             exist_rec.s_att = record_sl.s_att;
@@ -844,37 +875,18 @@ async function add_sl(exp_rec, noDownload = false) {
         return;
     }
     
+    // v1.4.2: раньше здесь было 5 веток с почти одинаковым кодом (new date /
+    // new url / hashChanged / new status / new file) — осталось 2
     let needDownload = false;
     if (noDownload && exist_date.getTime() === 0) {
         console.log('upd db');
     } else if (parsed_date > exist_date) {
         if (!noDownload) { record_sl.file_p = ''; record_sl.id_f = ''; needDownload = true; }
         console.log('new date');
-    } else if (record_sl.url_fh !== '' && record_sl.url_fh !== exist_rec.url_fh) {
-        if (!noDownload) { record_sl.file_p = ''; record_sl.id_f = ''; needDownload = true; }
-        console.log('new url');
-    } else if (hashChanged) {
-        // v1.4.0: «не активна» = completed/без статуса ИЛИ заброшенная ongoing
-        // (выводится из даты на лету — раньше это был статус 'old').
-        // У активных историй изменение hash — новые главы, перекачиваем;
-        // у остальных — артефакт регенерации zip фикхабом, тихо обновляем.
-        const silentHashUpdate = (record_sl.s_status !== 'ongoing' || isStaleOngoing(record_sl.s_status, record_sl.date_upd)) && exist_rec.file_p !== '';
-        if (!noDownload && !silentHashUpdate) {
-            record_sl.file_p = ''; record_sl.id_f = ''; needDownload = true;
-            console.log('new hash — перекачка');
-        } else {
-            record_sl.file_p = exist_rec.file_p || ''; record_sl.id_f = exist_rec.id_f || '';
-            console.log('new hash — без перекачки', silentHashUpdate ? '(не ongoing, файл есть)' : '');
-        }
-    } else if (record_sl.s_status !== exist_rec.s_status) {
-        // v1.3.9: file_p/id_f из импорта не теряются, если в БД их нет
-        record_sl.file_p = exist_rec.file_p || record_sl.file_p; record_sl.id_f = exist_rec.id_f || record_sl.id_f;
-        needDownload = !noDownload && (exist_rec.file_p === '');
-        console.log('new status');
     } else {
         record_sl.file_p = exist_rec.file_p || record_sl.file_p; record_sl.id_f = exist_rec.id_f || record_sl.id_f;
         needDownload = !noDownload && (exist_rec.file_p === '');
-        console.log('new file');
+        console.log(needDownload ? 'new file' : 'без перекачки');
     }
     // v1.4.0: инвариант «файл есть ⟹ попытка успешна» (как в миграции):
     // legacy-вход без s_att, но с восстановленным файлом — попытка была успешной
@@ -929,7 +941,20 @@ async function handleDownloadComplete(delta, dwd) {
             invalid = true;
         } else {
             const baseName = (downloadItem.filename || '').split(PATH_SEPARATOR_REGEX).pop();
-            if (baseName) rec.file_p = baseName; // v1.3.9: пустой filename не затирает file_p
+            // v1.3.9: пустой filename не затирает file_p
+            // v1.4.4: имя сверяется с ожидаемым (savedFileName(rec.url_fh)).
+            // Слепая нормализация убрана: для имён сервера с дефисами, не
+            // совпадающих с именем из URL, повторный stripDynamicSuffix
+            // отрезал бы честную часть имени. Принимаем очищенное имя только
+            // если оно совпадает с ожидаемым, иначе сохраняем как есть.
+            if (baseName) {
+                const expected = savedFileName(rec.url_fh);
+                if (expected && (baseName === expected || stripDynamicSuffix(baseName) === expected)) {
+                    rec.file_p = expected;
+                } else {
+                    rec.file_p = baseName;
+                }
+            }
             rec.id_f = delta.id;
             // v1.4.0: успешная загрузка — попытка ok; need_upd согласован
             // (раньше после invalid→ok флаг навсегда оставался false)
@@ -947,10 +972,10 @@ async function handleDownloadComplete(delta, dwd) {
             try { await chrome.downloads.removeFile(delta.id); } catch (e) { log('debug', 'bg', 'не удалось удалить невалидный файл', e); }
             try { await chrome.downloads.erase({ id: delta.id }); } catch (e) { log('debug', 'bg', 'не удалось удалить запись из истории загрузок', e); }
             fsd_monitor.c_e_s++;
-            await updateMetrics(m => { m.total_invalid_files++; return m; });
+            await bumpMetric('total_invalid_files');
         } else {
             fsd_monitor.c_u_s++;
-            await updateMetrics(m => { m.total_downloads_completed++; return m; });
+            await bumpMetric('total_downloads_completed');
             log('info', 'bg', 'загрузка завершена: ' + (rec.file_p || rec.url_s));
         }
     }
@@ -961,7 +986,8 @@ async function handleDownloadComplete(delta, dwd) {
 async function handleDownloadInterrupted(delta, dwd) {
     const attempts = (downloadResumeAttempts.get(delta.id) || 0) + 1;
     downloadResumeAttempts.set(delta.id, attempts);
-    await updateMetrics(m => { m.total_downloads_interrupted++; m.total_resume_attempts++; return m; });
+    await bumpMetric('total_downloads_interrupted');
+    await bumpMetric('total_resume_attempts');
     await persistRuntimeState();
     
     const errorCode = delta.error && delta.error.current;
@@ -981,7 +1007,7 @@ async function handleDownloadInterrupted(delta, dwd) {
             await putRecord(rec);
             await closePendingDownload(rec.url_s);
         }
-        await updateMetrics(m => { if (notFoundError) m.total_urls_not_found++; else m.total_urls_timeout++; return m; });
+        await bumpMetric(notFoundError ? 'total_urls_not_found' : 'total_urls_timeout');
         try { await chrome.downloads.erase({ id: delta.id }); } catch (e) { log('debug', 'bg', 'не удалось удалить запись из истории загрузок', e); }
         await persistRuntimeState();
         finishDownloadStep();
@@ -1005,18 +1031,16 @@ async function resumeDownload(downloadId) {
     if (!rec || !rec.url_fh) { finishDownloadStep(); return; }
     
     await startDownloadTimeout(rec.url_s); // v1.3.7: свежий watchdog
-    chrome.downloads.download({ url: rec.url_fh, saveAs: false, conflictAction: 'overwrite' }, function (newDownloadId) {
-        if (chrome.runtime.lastError) {
-            console.log('ошибка повторной загрузки:', chrome.runtime.lastError.message);
-            finishDownloadStep();
-        } else {
-            rec.id_f = newDownloadId;
-            putRecord(rec).catch(e => console.error('updateRecord:', e));
-            downloadResumeAttempts.set(newDownloadId, attempts);
-            activeDownloadUrls.add(rec.url_fh);
-            updateMetrics(m => { m.total_downloads_started++; return m; });
-            persistRuntimeState();
-        }
+    // v1.4.3: повторная загрузка тоже сохраняется под чистым именем —
+    // раньше шла мимо launchDownload и порождала дубли « (N)» на диске
+    launchDownload(rec.url_fh, savedFileName(rec.url_fh), () => {
+        finishDownloadStep();
+    }, (newDownloadId) => {
+        rec.id_f = newDownloadId;
+        putRecord(rec).catch(e => console.error('updateRecord:', e));
+        downloadResumeAttempts.set(newDownloadId, attempts);
+        activeDownloadUrls.add(rec.url_fh);
+        persistRuntimeState();
     });
 }
 
@@ -1074,7 +1098,7 @@ async function resumeProcessingIfNeeded() {
         currentlyProcessingStartedAt = 0;
         is_processing = false;
         fsd_monitor.flag_dwd = false;
-        await updateMetrics(m => { m.total_urls_timeout++; return m; });
+        await bumpMetric('total_urls_timeout');
     }
     await reattachPendingDownloads();
     const alarms = await chrome.alarms.getAll();
@@ -1267,7 +1291,7 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
             currentlyProcessingStartedAt = 0;
             is_processing = false;
             fsd_monitor.flag_dwd = false;
-            await updateMetrics(m => { m.total_urls_timeout++; return m; });
+            await bumpMetric('total_urls_timeout');
             await persistRuntimeState();
             if (!fsd_monitor.is_paused) process_next();
         }
@@ -1442,6 +1466,15 @@ chrome.runtime.onMessage.addListener(function (mess, sender, sendResponse) {
     return false;
 });
 
+// v1.4.3: общий хвост handleAddUrl/handleAddUrls — счётчик записей,
+// сброс очереди, сохранение состояния и продолжение конвейера
+async function finalizeAdd() {
+    fsd_monitor.s_c = await countRecord();
+    await flushDownloadQueue();
+    await persistAllState();
+    scheduleNext();
+}
+
 async function handleAddUrl(mess) {
     let exp = mess.exp_rec;
     if (!exp || !exp.url_s) {
@@ -1456,10 +1489,7 @@ async function handleAddUrl(mess) {
         }
     }
     await add_sl(exp, mess.noDownload || false);
-    fsd_monitor.s_c = await countRecord();
-    await flushDownloadQueue();
-    await persistAllState();
-    scheduleNext();
+    await finalizeAdd();
 }
 
 async function handleAddUrls(mess) {
@@ -1470,11 +1500,8 @@ async function handleAddUrls(mess) {
         await add_sl(exp, mess.noDownload || false);
         processed++;
     }
-    fsd_monitor.s_c = await countRecord();
-    await flushDownloadQueue();
-    await persistAllState();
     log('info', 'bg', 'add_urls: обработано записей: ' + processed);
-    scheduleNext();
+    await finalizeAdd();
 }
 
 chrome.runtime.onStartup.addListener(async () => { console.log('onStartup: браузер запущен, инициализация SW'); await init(); });

@@ -1,6 +1,19 @@
 'use strict';
 import { openDB } from './libs/idb.js';
 
+// v1.4.2: общие обёртки chrome.storage.local — вместо дюжины одинаковых
+// try/catch в каждой save*/load* обёртке. Ошибка не роняет поток, лишь
+// логируется, как и раньше.
+async function setLocal(key, value) {
+    try { await chrome.storage.local.set({ [key]: value }); } catch (e) { console.warn(key + ':', e); }
+}
+async function getLocal(key) {
+    try { return (await chrome.storage.local.get(key))[key]; } catch (e) { console.warn(key + ':', e); return null; }
+}
+async function removeLocal(keys) {
+    try { await chrome.storage.local.remove(keys); } catch (e) { console.warn(String(keys) + ':', e); }
+}
+
 export const FIVE_YEARS_MS = 5 * 365.25 * 24 * 60 * 60 * 1000;
 export const FICHUB_HOST = 'fichub.net';
 export const FICHUB_BASE = 'https://fichub.net/?b=1&q=';
@@ -58,7 +71,7 @@ export class t_rec_sl {
         this.url_fh = '';
         this.file_p = '';
         this.id_f = '';
-        this.hash_f = '';
+        this.hash_f = '';  // v1.4.2: НЕ используется в логике — хеш фикхаба динамический и всегда вызывал ложные срабатывания. Поле оставлено для совместимости старых записей.
         this.need_upd = false; // v1.3.7: флаг необходимости обновления
         this.s_att = '';   // v1.4.0: статус попытки: '' | 'ok' | 'timeout' | 'not_found' | 'invalid'
         this.t_att = 0;    // v1.4.0: время последней попытки (epoch ms)
@@ -190,6 +203,23 @@ export function buildFileName(url_s) {
     return prefix + parts[4];
 }
 
+// v1.4.2: имя файла без динамического хвоста фикхаба — «исходное имя минус
+// текст между последним "-" и ".zip"». Хвост меняется при каждой регенерации
+// архива и порождал дубли « (1)», « (2)» на диске.
+// v1.4.3: операция НЕ идемпотентна для баз с дефисами («a-b-123.zip» →
+// «a-b.zip» → «a.zip»), поэтому канонические имена buildFileName защищены
+// от повторного срезания — их хвост это id фика, а не динамический хвост.
+// Вызывать один раз на исходное имя сервера.
+const CANONICAL_NAME_REGEX = /^(ao3_|ff_|sb_|sv_)\d+\.zip$/i;
+export function stripDynamicSuffix(fileName) {
+    if (!fileName || typeof fileName !== 'string' || !/\.zip$/i.test(fileName)) return fileName || '';
+    if (CANONICAL_NAME_REGEX.test(fileName)) return fileName;
+    const base = fileName.slice(0, -4);
+    const dashIdx = base.lastIndexOf('-');
+    if (dashIdx === -1) return base + '.zip';
+    return base.slice(0, dashIdx) + '.zip';
+}
+
 export function formatDate(date) {
     if (!date) return '—';
     const d = date instanceof Date ? date : new Date(date);
@@ -220,66 +250,38 @@ export async function getDB() {
     return _dbPromise;
 }
 
-export async function saveMonitorState(monitor) {
-    try { await chrome.storage.local.set({ [STORAGE_KEY_MONITOR]: monitor.toJSON() }); } catch (e) { console.warn('saveMonitorState error:', e); }
-}
-export async function saveQueueArr(arr) {
-    try { await chrome.storage.local.set({ [STORAGE_KEY_QUEUE]: arr || [] }); } catch (e) { console.warn('saveQueueArr error:', e); }
-}
+export async function saveMonitorState(monitor) { await setLocal(STORAGE_KEY_MONITOR, monitor.toJSON()); }
+export async function saveQueueArr(arr) { await setLocal(STORAGE_KEY_QUEUE, arr || []); }
 export async function loadMonitorState() {
-    let mon = null, qArr;
-    try {
-        const result = await chrome.storage.local.get([STORAGE_KEY_MONITOR, STORAGE_KEY_QUEUE]);
-        mon = result[STORAGE_KEY_MONITOR] || null;
-        qArr = result[STORAGE_KEY_QUEUE];
-    } catch (e) { console.warn('loadMonitorState error:', e); return null; }
+    const mon = await getLocal(STORAGE_KEY_MONITOR);
     if (!mon) return null;
+    let qArr = await getLocal(STORAGE_KEY_QUEUE);
     if (!Array.isArray(qArr)) qArr = Array.isArray(mon.arr_sl) ? mon.arr_sl : [];
     mon.arr_sl = qArr;
     return mon;
 }
-export async function clearMonitorState() {
-    try { await chrome.storage.local.remove([STORAGE_KEY_MONITOR, STORAGE_KEY_QUEUE]); } catch (e) { console.warn('clearMonitorState error:', e); }
-}
+export async function clearMonitorState() { await removeLocal([STORAGE_KEY_MONITOR, STORAGE_KEY_QUEUE]); }
 
-export async function saveRuntimeState(state) {
-    try { await chrome.storage.local.set({ [STORAGE_KEY_RUNTIME]: state }); } catch (e) { console.warn('saveRuntimeState error:', e); }
-}
-export async function loadRuntimeState() {
-    try { const result = await chrome.storage.local.get(STORAGE_KEY_RUNTIME); return result[STORAGE_KEY_RUNTIME] || null; } catch (e) { console.warn('loadRuntimeState error:', e); return null; }
-}
+export async function saveRuntimeState(state) { await setLocal(STORAGE_KEY_RUNTIME, state); }
+export async function loadRuntimeState() { return (await getLocal(STORAGE_KEY_RUNTIME)) || null; }
 
 export async function saveFetchState(url_s, state) {
-    try {
-        if (!state) {
-            const result = await chrome.storage.local.get(STORAGE_KEY_FETCH_STATE);
-            const cur = result[STORAGE_KEY_FETCH_STATE];
-            if (cur && cur.url_s === url_s) await chrome.storage.local.remove(STORAGE_KEY_FETCH_STATE);
-            return;
-        }
-        await chrome.storage.local.set({ [STORAGE_KEY_FETCH_STATE]: { url_s, state } });
-    } catch (e) { console.warn('saveFetchState error:', e); }
+    if (!state) {
+        const cur = await getLocal(STORAGE_KEY_FETCH_STATE);
+        if (cur && cur.url_s === url_s) await removeLocal(STORAGE_KEY_FETCH_STATE);
+        return;
+    }
+    await setLocal(STORAGE_KEY_FETCH_STATE, { url_s, state });
 }
 export async function loadFetchState(url_s) {
-    try {
-        const result = await chrome.storage.local.get(STORAGE_KEY_FETCH_STATE);
-        const cur = result[STORAGE_KEY_FETCH_STATE];
-        return (cur && cur.url_s === url_s) ? cur.state : null;
-    } catch (e) { console.warn('loadFetchState error:', e); return null; }
+    const cur = await getLocal(STORAGE_KEY_FETCH_STATE);
+    return (cur && cur.url_s === url_s) ? cur.state : null;
 }
-export async function clearAllFetchStates() {
-    try { await chrome.storage.local.remove(STORAGE_KEY_FETCH_STATE); } catch (e) { console.warn('clearAllFetchStates error:', e); }
-}
+export async function clearAllFetchStates() { await removeLocal(STORAGE_KEY_FETCH_STATE); }
 
-export async function saveDownloadQueue(queue) {
-    try { await chrome.storage.local.set({ [STORAGE_KEY_DOWNLOAD_QUEUE]: queue }); } catch (e) { console.warn('saveDownloadQueue error:', e); }
-}
-export async function loadDownloadQueue() {
-    try { const result = await chrome.storage.local.get(STORAGE_KEY_DOWNLOAD_QUEUE); return result[STORAGE_KEY_DOWNLOAD_QUEUE] || []; } catch (e) { console.warn('loadDownloadQueue error:', e); return []; }
-}
-export async function clearDownloadQueue() {
-    try { await chrome.storage.local.remove(STORAGE_KEY_DOWNLOAD_QUEUE); } catch (e) { console.warn('clearDownloadQueue error:', e); }
-}
+export async function saveDownloadQueue(queue) { await setLocal(STORAGE_KEY_DOWNLOAD_QUEUE, queue); }
+export async function loadDownloadQueue() { return (await getLocal(STORAGE_KEY_DOWNLOAD_QUEUE)) || []; }
+export async function clearDownloadQueue() { await removeLocal(STORAGE_KEY_DOWNLOAD_QUEUE); }
 
 export const DEFAULT_METRICS = {
     sw_restarts: 0, last_sw_start: 0, total_urls_processed: 0, total_urls_timeout: 0,
@@ -302,7 +304,7 @@ export async function loadMetrics() {
 }
 export async function saveMetrics(metrics) {
     _metricsCache = metrics;
-    try { await chrome.storage.local.set({ [STORAGE_KEY_METRICS]: metrics }); } catch (e) { console.warn('saveMetrics error:', e); }
+    await setLocal(STORAGE_KEY_METRICS, metrics);
 }
 export async function updateMetrics(updater) {
     const m = await loadMetrics();
@@ -324,20 +326,17 @@ export async function flushMetrics() {
 
 export async function clearAllState() {
     await clearMonitorState();
-    try { await chrome.storage.local.remove(STORAGE_KEY_RUNTIME); } catch (e) { /* ignore */ }
+    await removeLocal(STORAGE_KEY_RUNTIME);
     await clearAllFetchStates();
     await clearDownloadQueue();
 }
 
 let _settingsCache = null;
 export async function loadSettings() {
-    try {
-        const result = await chrome.storage.local.get(STORAGE_KEY_SETTINGS);
-        const stored = result[STORAGE_KEY_SETTINGS] || {};
-        const merged = { ...SETTINGS_DEFAULTS, ...stored };
-        _settingsCache = merged;
-        return merged;
-    } catch (e) { console.warn('loadSettings error:', e); return { ...SETTINGS_DEFAULTS }; }
+    const stored = (await getLocal(STORAGE_KEY_SETTINGS)) || {};
+    const merged = { ...SETTINGS_DEFAULTS, ...stored };
+    _settingsCache = merged;
+    return merged;
 }
 export async function saveSettings(settings) {
     const merged = { ...SETTINGS_DEFAULTS, ...settings };
@@ -435,14 +434,12 @@ export async function flushLog() {
         }
     }
 }
-export async function loadLog() {
-    try { const result = await chrome.storage.local.get(STORAGE_KEY_LOG); return result[STORAGE_KEY_LOG] || []; } catch (e) { console.warn('loadLog error:', e); return []; }
-}
+export async function loadLog() { return (await getLocal(STORAGE_KEY_LOG)) || []; }
 export async function clearLog() {
     _logVersion++; // v1.3.9: летящие flushLog обязаны отказаться от записи
     _logQueue = [];
     if (_logTimer) { clearTimeout(_logTimer); _logTimer = null; }
-    try { await chrome.storage.local.remove(STORAGE_KEY_LOG); } catch (e) { console.warn('clearLog error:', e); }
+    await removeLocal(STORAGE_KEY_LOG);
 }
 
 const ALLOWED_MIME_EXACT = ['application/epub+zip', 'application/pdf', 'application/zip', 'application/x-zip-compressed', 'application/x-zip', 'application/x-mobipocket-ebook', 'application/octet-stream'];
